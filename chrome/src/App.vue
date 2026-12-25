@@ -55,7 +55,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue';
+import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { RotateCw, Plus } from 'lucide-vue-next';
 import WorkspaceView from './views/WorkspaceView.vue';
 import { isChromeExtension } from './services/bookmarkStorage.js';
@@ -79,11 +79,24 @@ function handleManualSync() {
   workspace.value?.manualSyncRemote();
 }
 
+function onStorageChanged(changes, area) {
+  if (area === 'local' && 'cutbookmark_service_type' in changes) {
+    serviceType.value = changes.cutbookmark_service_type.newValue === 'cloud' ? 'cloud' : 'selfhosted';
+  }
+}
+
 onMounted(() => {
   if (isChromeExtension()) {
     chrome.storage.local.get(['cutbookmark_service_type'], (res) => {
       serviceType.value = res?.cutbookmark_service_type === 'cloud' ? 'cloud' : 'selfhosted';
     });
+    chrome.storage.onChanged?.addListener(onStorageChanged);
+  }
+});
+
+onUnmounted(() => {
+  if (isChromeExtension()) {
+    chrome.storage.onChanged?.removeListener(onStorageChanged);
   }
 });
 </script>

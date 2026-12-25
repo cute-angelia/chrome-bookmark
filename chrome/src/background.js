@@ -1,5 +1,6 @@
 import { checkUrlBookmarked, setExtensionBookmarkIcon, clearGlobalBadge, refreshActiveTabIcon, saveToNativeFolder, removeFromNativeFolder, recordBookmarkVisitIfMatched } from './services/nativeBookmarkSync.js';
 import { remoteAddBookmark, remoteDeleteBookmark, openRemoteLibraries } from './services/remoteApi.js';
+import { exchangeCloudAuthCode, isAllowedExternalOrigin } from './services/sync/cloudAuth.js';
 
 console.log('CutBookmark 2.0 Background Service Worker 初始化');
 
@@ -200,4 +201,50 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       });
       return true;
   }
+});
+
+// 监听官网登录 / 支付完成后的外部消息回调（仅允许受信任官方域名）
+chrome.runtime.onMessageExternal?.addListener((request, sender, sendResponse) => {
+  if (!isAllowedExternalOrigin(sender?.url)) {
+    sendResponse({ ok: false, error: 'FORBIDDEN_ORIGIN' });
+    return;
+  }
+
+  if (request?.type === 'PING') {
+    sendResponse({
+      ok: true,
+      version: chrome.runtime.getManifest?.()?.version || '2.0.0'
+    });
+    return;
+  }
+
+  if (request?.type === 'CLOUD_AUTH_CALLBACK' && request?.code) {
+    (async () => {
+      try {
+        const session = await exchangeCloudAuthCode(request.code, {
+          apiBase: request.apiBase,
+          deviceName: request.deviceName || 'Chrome Extension'
+        });
+        try {
+          chrome.runtime.sendMessage({ type: 'CLOUD_SESSION_UPDATED' }).catch?.(() => {});
+        } catch {
+          // 无打开的前端页面时忽略
+        }
+        sendResponse({
+          ok: true,
+          user: session.user,
+          subscription: session.subscription
+        });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err.code || 'EXCHANGE_FAILED',
+          message: err.message || '授权码兑换失败'
+        });
+      }
+    })();
+    return true;
+  }
+
+  sendResponse({ ok: false, error: 'UNKNOWN_MESSAGE' });
 });

@@ -192,6 +192,8 @@ import {
   findNativeBookmarkMatches, setExtensionBookmarkIcon
 } from '../services/nativeBookmarkSync.js';
 import { readChromeLibrary, normalizeBookmarkUrl, aggregateBookmarksByUrl } from '../services/bookmarkLibrary.js';
+import { getCloudSession, getActiveServiceType } from '../services/sync/cloudAuth.js';
+import { enqueueBookmarkChange } from '../services/sync/syncQueue.js';
 
 const pageTitle = ref('');
 const pageUrl = ref('');
@@ -444,8 +446,17 @@ async function saveBookmark() {
       }
     }
 
-    // 5. 同步向远程自建服务 POST /api/bookmarks/add 提交
-    if (isServerConnected.value) {
+    // 5. 同步至官方云端离线队列或远程自建服务
+    const activeService = await getActiveServiceType();
+    if (activeService === 'cloud') {
+      const cloudSession = await getCloudSession();
+      if (cloudSession?.accessToken || cloudSession?.refreshToken) {
+        enqueueBookmarkChange(newBm).catch(() => {});
+        showToast(screenshotUrl.value ? '已保存并加入云端同步队列！' : '已保存并加入云端同步队列（未获取到网页截图）');
+      } else {
+        showToast(screenshotUrl.value ? '书签与快照已保存至本地！' : '书签已保存（未生成截图）');
+      }
+    } else if (isServerConnected.value) {
       const remoteRes = await remoteAddBookmark({
         url: pageUrl.value,
         title: pageTitle.value,

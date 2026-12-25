@@ -34,5 +34,11 @@
   "optional_host_permissions": [
     "https://*/*",
     "http://*/*"
-  ]
+  ],
+  "externally_connectable": {
+    "matches": [
+      "https://cutbookmark.com/*",
+      "https://*.cutbookmark.com/*"
+    ]
+  }
 }

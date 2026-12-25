@@ -1,0 +1,15 @@
+services:
+  cutbookmark-server:
+    build: .
+    container_name: cutbookmark-server
+    restart: unless-stopped
+    ports:
+      - "38112:38112"
+    environment:
+      - PORT=38112
+      - DATA_DIR=/data
+      - ADMIN_USERNAME=admin
+      - ADMIN_PASSWORD=please-change-this-password
+      - CORS_ORIGIN=*
+    volumes:
+      - ./data:/data

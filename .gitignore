@@ -1,6 +1,10 @@
 .DS_Store
 **/.DS_Store
 node_modules
+chrome/node_modules
+chrome/dist
+server/node_modules
+server/data
 /dist
 dist-zip
 build/

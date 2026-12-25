@@ -796,6 +796,9 @@ import { getServerConfig, fetchRemoteBookmarkUpdates, fetchRemoteBookmarkByUrl, 
 import { saveToNativeFolder, findNativeBookmarkMatches, moveNativeBookmark } from '../services/nativeBookmarkSync.js';
 import { readChromeLibrary, normalizeRemoteBookmarks, mergeLibraryBookmarks, mergeRemoteBookmarks, reconcileRecords, mergeSourceFolders, aggregateBookmarksByUrl, normalizeBookmarkUrl, domainOf } from '../services/bookmarkLibrary.js';
 import { captureBookmark } from '../services/bookmarkService.js';
+import { getCloudSession, getActiveServiceType } from '../services/sync/cloudAuth.js';
+import { enqueueBookmarkChange, ensureSyncId } from '../services/sync/syncQueue.js';
+import { OfficialCloudAdapter } from '../services/sync/adapters.js';
 
 const emit = defineEmits(['connection-state']);
 
@@ -1421,6 +1424,14 @@ async function persistBookmark(bookmark) {
   } catch {
     await persistChanges();
   }
+  if (serverConfig.value.serviceType === 'cloud') {
+    getCloudSession().then((session) => {
+      if (session?.accessToken || session?.refreshToken) {
+        ensureSyncId(bookmark);
+        enqueueBookmarkChange(bookmark).catch(() => {});
+      }
+    }).catch(() => {});
+  }
 }
 
 async function persistActiveBookmark() {
@@ -1571,6 +1582,13 @@ async function deleteSingle(id) {
 
   // 3. 移入回收站存储
   trashBookmarks.value = await moveToTrashStorage(target);
+  if (serverConfig.value.serviceType === 'cloud') {
+    getCloudSession().then((session) => {
+      if (session?.accessToken || session?.refreshToken) {
+        enqueueBookmarkChange(target, { deletedAt: Date.now() }).catch(() => {});
+      }
+    }).catch(() => {});
+  }
 
   // 4. 重置选中项并提示
   if (selectedBookmarkId.value === id) {
@@ -2238,6 +2256,14 @@ async function batchDelete() {
   await persistChanges();
 
   trashBookmarks.value = await moveToTrashStorage(targets);
+  if (serverConfig.value.serviceType === 'cloud') {
+    getCloudSession().then((session) => {
+      if (session?.accessToken || session?.refreshToken) {
+        const deletedAt = Date.now();
+        targets.forEach((t) => enqueueBookmarkChange(t, { deletedAt }).catch(() => {}));
+      }
+    }).catch(() => {});
+  }
 
   selectedBatchIds.value = [];
   isBatchMode.value = false;
@@ -2612,7 +2638,7 @@ async function refreshChrome(force = false) {
 }
 
 function refreshRemote() {
-  const key = JSON.stringify([serverConfig.value.server, serverConfig.value.token]);
+  const key = JSON.stringify([serverConfig.value.serviceType, serverConfig.value.server, serverConfig.value.token]);
   if (pendingRemote?.key === key) return pendingRemote.promise;
   const promise = loadRemote().finally(() => {
     if (pendingRemote?.promise === promise) pendingRemote = null;
@@ -2624,6 +2650,49 @@ function refreshRemote() {
 async function loadRemote() {
   const generation = ++remoteGeneration;
   const config = { ...serverConfig.value };
+
+  // 官方云端 V2 增量同步适配器
+  if (config.serviceType === 'cloud') {
+    const session = await getCloudSession();
+    if (!session?.accessToken && !session?.refreshToken) {
+      setConnectionState('disconnected', 'cloud');
+      return;
+    }
+    setConnectionState('connecting', 'cloud');
+    try {
+      const result = await OfficialCloudAdapter.syncAll();
+      if (disposed || generation !== remoteGeneration) return;
+      const deletedSet = new Set(result.deletedSyncIds || []);
+      const kept = bookmarks.value.filter(
+        (b) => !(b.syncId && deletedSet.has(b.syncId) && b.source === 'remote')
+      );
+      const apiBase = (session.apiBase || 'https://api.cutbookmark.com').replace(/\/+$/, '');
+      const merged = mergeLibraryBookmarks(kept, [
+        ...kept.filter((b) => b.source === 'chrome'),
+        ...result.bookmarks
+      ]);
+      bookmarks.value = reconcileRecords(bookmarks.value, aggregateBookmarksByUrl(merged));
+      folders.value = mergeSourceFolders(
+        folders.value,
+        [{ id: `remote:${apiBase}`, name: '官方云端', source: 'remote', depth: 0 }],
+        'remote'
+      );
+      setConnectionState('connected', 'cloud');
+      if (result.paymentRequired) {
+        showToast('云端试用或订阅已到期，当前仅支持只读拉取', 'warning');
+      }
+      try {
+        await persistChanges();
+        await saveStoredFolders(folders.value);
+      } catch (error) {
+        console.warn('Cloud bookmarks could not be cached:', error);
+      }
+    } catch {
+      if (!disposed && generation === remoteGeneration) setConnectionState('disconnected', 'cloud');
+    }
+    return;
+  }
+
   if (!config.server || !config.token) {
     bookmarks.value = reconcileRecords(bookmarks.value, bookmarks.value.filter(b => b.source !== 'remote'));
     folders.value = reconcileRecords(folders.value, folders.value.filter(f => f.source !== 'remote'));
@@ -2666,7 +2735,14 @@ const isManualSyncing = ref(false);
 
 async function manualSyncRemote() {
   if (isManualSyncing.value) return;
-  if (!serverConfig.value.server || !serverConfig.value.token) {
+  if (serverConfig.value.serviceType === 'cloud') {
+    const session = await getCloudSession();
+    if (!session?.accessToken && !session?.refreshToken) {
+      showServerModal.value = true;
+      showToast('请先登录官方云端账号', 'info');
+      return;
+    }
+  } else if (!serverConfig.value.server || !serverConfig.value.token) {
     showServerModal.value = true;
     showToast('请先配置并连接远程服务', 'info');
     return;
@@ -2693,12 +2769,18 @@ defineExpose({
 });
 
 async function reloadConfig(force = false) {
-  serverConfig.value = await getServerConfig();
+  const [cfg, mode] = await Promise.all([getServerConfig(), getActiveServiceType()]);
+  serverConfig.value = { ...cfg, serviceType: mode };
+  setConnectionState(connectionState.value, mode);
   if (!disposed && force) await refreshRemote();
 }
 
 function handleRuntimeMessage(message, sender, sendResponse) {
-  if (message?.type === 'BOOKMARK_VISITED') {
+  if (message?.type === 'CLOUD_SESSION_UPDATED') {
+    serverConfig.value.serviceType = 'cloud';
+    setConnectionState('connecting', 'cloud');
+    refreshRemote();
+  } else if (message?.type === 'BOOKMARK_VISITED') {
     const { id, url, visits, lastVisited } = message.payload || {};
     const norm = url ? normalizeBookmarkUrl(url) : '';
     const targets = bookmarks.value.filter(b => (id && b.id === id) || (norm && normalizeBookmarkUrl(b.url) === norm));
@@ -2739,7 +2821,9 @@ function onGlobalKeyDown(e) {
 }
 
 function onStorageChanged(changes, area) {
-  if (area === 'local' && ['cutbookmark_remote_config_v2', 'server', 'token', 'username'].some(key => key in changes)) reloadConfig(true);
+  if (area === 'local' && ['cutbookmark_remote_config_v2', 'cutbookmark_cloud_session_v2', 'cutbookmark_service_type', 'server', 'token', 'username'].some(key => key in changes)) {
+    reloadConfig(true);
+  }
 }
 
 onMounted(async () => {
